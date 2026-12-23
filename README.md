@@ -1,32 +1,46 @@
 # 文书档案归档助手
 
-面向日常管理类文书档案，按部门范围完成资料盘点、期限判定、三表目录编制、复制归位和自检。内置九建公司2025版范围，其他单位应替换对应制度与代码。本技能不处理建设项目六表三级目录。
+面向日常管理类文书档案：各部门把资料放进约定的「待归档」目录，档案室跑一条命令，得到 `年度/永久|长期|短期/部门/四位序号-题名/文件` 的实体结构和永久/长期/短期三表目录。内置九建公司2025版范围（机器可读条目 `assets/rules/归档范围与期限.csv`），其他单位应替换对应制度与代码。本技能不处理建设项目六表三级目录。
 
-## 使用
+## 一键模式（1.2.0 新增）
 
-把整个技能文件夹放入Agent的技能目录，提供部门、归档年度、资料位置和现有目录表（没有也可新建）。例如：
+```text
+python scripts/archive_run.py --inbox 待归档 --init                     :: 建部门投递骨架
+python scripts/archive_run.py --inbox 待归档 --out 成果 --year 2026 --dry-run
+python scripts/archive_run.py --inbox 待归档 --out 成果 --year 2026
+```
 
-> 整理2026年办公室文书档案，材料在D:\待归档，目录表用现有附件3，成果放D:\档案成果。保留原件，拿不准的单列。
+一条命令完成：认部门（含简称别名）→ 按事项归单元 → 从制度表判期限 → 编档号（每期限每部门各自从 0001 起）→ 复制归位（sha256 校验、不删源、不覆盖）→ 生成三表目录 xlsx（版式对齐附件3）→ 出归档报告与 `待确认清单.csv` → 目录与实体自检。
 
-支持WorkBuddy、Codex等可读取SKILL.md、执行本地Python及编辑表格的Agent。Python 3.11+，目录对账需openpyxl，按scripts/requirements.txt准备。Agent负责档案判断与表格编制；脚本不会仅凭关键词自动决定期限。
+- **期限不等于全自动**：仅凭文件名判期限实测约 66% 准确，脚本给「期限＋依据＋置信度」，档案室在 `待确认清单.csv` 填一列后 `--confirm` 回填重跑。
+- **分次投递**：`--catalog 已有目录.xlsx` 接续最大号、合并旧记录；重跑同一批只跳过，不重复占号。
+- 完整约定（投递目录、`_说明.txt`、成果结构、给部门的一页话）见 [references/80-一键模式.md](references/80-一键模式.md)。
 
-首次运行 `python scripts/restore_resources.py` 从内置文本资源还原三表Excel模板。无需外部模板下载。所有业务资源随包携带，发布包只含文本文件，避免SkillHub跳过Excel导致模板缺失。
+## 专家模式
 
-## 1.1.1优化
+资料零散、跨年度、需要人工判关联件时，仍可逐步做：读取部门范围 → 盘点去重 → 编制/续写三表 → `plan.csv` 驱动复制与对账，见 SKILL.md 第 1–4 节和 `references/98-成果结构与关联件.md`。
 
-实体成果按“年度/永久或长期或短期/部门/四位序号-题名”输出。正文、附件、审批单及请示批复等同事项关联件进入同一单元，保留多格式版本及内部子目录。计划支持关联组并拒绝将同组拆到不同单元，见[成果结构与关联件](references/98-成果结构与关联件.md)。
+```text
+python scripts/scan_source.py --src D:\待归档 --year 2026 --out 候选清单.md
+python scripts/copy_units.py --plan plan.csv --root 成果\2026年 --dry-run
+python scripts/check_archive.py --root 成果\2026年 --catalog 成果\2026年\九建公司2026年管理类档案目录.xlsx
+```
 
-- 合并重复说明，取消逐阶段反复审批，只确认缺项和实际歧义。
-- 年份不明材料保留待核对；重复--src正确合并，成果目录可明确排除。
-- 复制前整批校验路径、空源、重复编号和同名异内容；同内容重复运行跳过并校验哈希。
-- 目录与实体按期限、部门、序号逐项对账，修复实体为零却漏报、依赖缺失却宣称通过的问题。
-- 责任者按实际出具单位，未知日期不猜填；保留原表格式与人工修改，编号接续最大已用流水。
+支持 WorkBuddy、Codex 等可读取 SKILL.md、执行本地 Python 及编辑表格的 Agent。Python 3.11+，生成目录对账需 openpyxl，按 `scripts/requirements.txt` 准备。
 
 ## 验证
 
 ```text
 python -m unittest discover -s tests -v
-python scripts/restore_resources.py
+python scripts/eval_rules.py --catalog 往年目录.xlsx      :: 用往年成果回测期限建议命中率
+python scripts/restore_resources.py                       :: 还原三表 Excel 模板
 ```
 
-SkillHub发布目录须有SKILL.md根文件；slug为wenshu-archiving，版本1.1.1，MIT许可。详细业务流程见SKILL.md，辅助指南按需读取。
+首次运行 `python scripts/restore_resources.py` 从内置文本资源还原三表模板，无需外部下载。所有业务资源随包携带。
+
+## 版本
+
+- 1.2.0：新增一键模式（`archive_run.py` + `classify.py` + `build_catalog.py` + 制度 CSV）、三表自动生成、待确认回填、续编与幂等重跑、目录实体自检、管线单元测试；SKILL.md 改为「一键模式主入口 + 专家模式」。
+- 1.1.1：实体成果按「年度/期限/部门/四位序号-题名」输出，同事项关联件进同一单元，计划支持关联组；合并重复审批环节，修正重复 `--src` 合并、实体为零漏报等问题。
+
+SkillHub 发布目录须有 SKILL.md 根文件；slug 为 `wenshu-archiving`，版本 1.2.0，MIT 许可。
