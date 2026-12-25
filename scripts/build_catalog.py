@@ -71,7 +71,7 @@ def build(rows, out_path, year, company, unit_code="SIGJ09"):
             notes = ""
             if period != "永久":
                 n = int(r.get("关联件数") or 1)
-                notes = "关联归档，共%d件" % n if n > 1 else ""
+                notes = r.get("关联说明") or ("关联归档，共%d件" % n if n > 1 else "")
             ws.append([int(r["序号"]), r["档号"], r.get("收发文", ""), r.get("文号", ""),
                        r.get("责任者", ""), r["题名"], _dt(r.get("日期")),
                        RETENTION[period], r["部门"],

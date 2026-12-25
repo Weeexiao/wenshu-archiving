@@ -16,6 +16,7 @@ from pathlib import Path
 import argparse
 import csv
 import datetime
+import os
 import re
 import shutil
 import sys
@@ -110,7 +111,7 @@ class Unit:
 def collect(inbox: Path):
     units, unknown = [], []
     for top in sorted(inbox.iterdir()):
-        if skipped(top):
+        if skipped(top) or top.name == "投递说明.txt":
             continue
         if top.is_dir():
             dept = classify.normalize_dept(top.name)
@@ -240,22 +241,27 @@ def load_catalog_rows(catalog):
     import openpyxl
     wb = openpyxl.load_workbook(catalog, read_only=True, data_only=True)
     try:
+        if not set(PERIODS).issubset(wb.sheetnames):
+            raise ValueError("已有目录缺少永久、长期或短期工作表：%s" % catalog)
         for sheet in PERIODS:
-            if sheet not in wb.sheetnames:
-                continue
             for r in wb[sheet].iter_rows(min_row=4, max_col=10, values_only=True):
-                if not r or not r[1]:
+                if not r or not any(v is not None for v in r):
                     continue
+                if not r[1] or not r[5] or not r[8]:
+                    raise ValueError("已有目录行缺档号、题名或部门：%s" % sheet)
                 code = str(r[1])
                 m = re.search(r"-(\d{4})$", code)
                 date = r[6]
                 if isinstance(date, (datetime.date, datetime.datetime)):
                     date = "%04d-%02d-%02d" % (date.year, date.month, date.day)
+                note = str(r[9] or "") if sheet != "永久" else ""
+                count = re.search(r"共(\d+)件", note)
                 rows.append(dict(期限=sheet, 部门=str(r[8] or ""),
                                  序号=int(m.group(1)) if m else 0,
                                  题名=str(r[5] or ""), 收发文=str(r[2] or ""),
                                  文号=str(r[3] or ""), 责任者=str(r[4] or ""),
-                                 日期=str(date or ""), 关联件数=1, 档号=code,
+                                 日期=str(date or ""), 关联件数=int(count.group(1)) if count else 1, 档号=code,
+                                 关联说明=note,
                                  归档路径=str(r[9] or "") if sheet == "永久" else ""))
     finally:
         wb.close()
@@ -292,31 +298,286 @@ def self_check(root, rows):
     return issues
 
 
-def copy_unit(u: Unit, log, dry_run=False):
-    target = u.dest
+def source_jobs(u, inbox):
+    """散文件也必须复制完整关联组；禁止跨出投递根的链接。"""
+    base = u.source if u.source.is_dir() else u.source.parent
     jobs = []
-    if u.source.is_file():
-        jobs.append((u.source, target / u.source.name))
-    else:
-        for p in sorted(u.source.rglob("*")):
-            if p.is_file() and not skipped(p):
-                jobs.append((p, target / p.relative_to(u.source)))
-    if not jobs:
-        raise ValueError("没有可复制的文件")
-    for src, dst in jobs:
+    for src in sorted(u.files):
+        if not inside(src, inbox) or src.is_symlink() or any(
+                p.is_symlink() or getattr(p, "is_junction", lambda: False)()
+                for p in src.parents if p != inbox and inside(p, inbox)):
+            raise ValueError("源资料含外部路径或链接：%s" % src)
+        jobs.append((src, src.relative_to(base)))
+    if not jobs or not any(src.stat().st_size > 0 for src, _ in jobs):
+        raise ValueError("源单元为空：%s" % u.title)
+    return jobs
+
+
+def copy_jobs(jobs, target):
+    for src, relative in jobs:
+        dst = target / relative
         if dst.exists():
             if dst.is_file() and sha(dst) == sha(src):
                 continue
-            raise ValueError("目标已存在同名异内容文件：%s" % dst.name)
-        if dry_run:
-            continue
+            raise ValueError("目标存在同名异内容：%s" % dst)
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dst)
         if sha(dst) != sha(src):
-            raise ValueError("复制后校验失败：%s" % dst.name)
-    log.append("%s复制 %d 个文件 → %s" % ("拟" if dry_run else "已",
-                                        len(jobs), target.relative_to(target.parent.parent)))
-    return len(jobs)
+            raise ValueError("复制后校验失败：%s" % dst)
+
+
+def matter_key(dept, title):
+    return (classify.normalize_dept(dept) or dept, classify.safe_title(title))
+
+
+CONFIRM_FIELDS = ["部门", "题名", "建议期限", "依据", "置信", "确认期限"]
+
+
+def confirm_rows(path):
+    records = {}
+    if not path:
+        return records
+    with Path(path).open(encoding="utf-8-sig", newline="") as f:
+        reader = csv.DictReader(f)
+        if not {"部门", "题名", "确认期限"}.issubset(reader.fieldnames or []):
+            raise ValueError("确认表缺少必要字段：%s" % path)
+        for r in reader:
+            dept, title = (r.get("部门") or "").strip(), (r.get("题名") or "").strip()
+            if not dept or not title:
+                raise ValueError("确认表存在空部门或题名")
+            k = matter_key(dept, title)
+            if k in records:
+                raise ValueError("确认表事项重复：%s / %s" % k)
+            r = {field: (r.get(field) or "").strip() for field in CONFIRM_FIELDS}
+            value = r["确认期限"]
+            if value and classify.period_folder(value) not in PERIODS:
+                raise ValueError("无效确认期限：%s / %s" % (title, value))
+            if value:
+                r["确认期限"] = classify.period_folder(value)
+            records[k] = r
+    return records
+
+
+def existing_records(root, catalog, extra_catalog):
+    """先对账再改动：目录与实体必须一一对应，同事项跨期限重复不得自动合并。"""
+    physical, numbers = {}, set()
+    for period in PERIODS:
+        parent = root / period
+        if not parent.exists():
+            continue
+        if parent.is_symlink() or getattr(parent, "is_junction", lambda: False)():
+            raise ValueError("成果目录含链接：%s" % parent)
+        for dept_dir in sorted(parent.iterdir()):
+            if skipped(dept_dir):
+                continue
+            if not dept_dir.is_dir() or dept_dir.is_symlink() or getattr(dept_dir, "is_junction", lambda: False)():
+                raise ValueError("部门目录异常：%s" % dept_dir)
+            for unit in sorted(dept_dir.iterdir()):
+                if skipped(unit):
+                    continue
+                m = re.fullmatch(r"(\d{4})-(.+)", unit.name)
+                if not m or not unit.is_dir() or unit.is_symlink() or getattr(unit, "is_junction", lambda: False)() or not inside(unit, root):
+                    raise ValueError("归档实体目录异常：%s" % unit)
+                seq = int(m.group(1))
+                k = matter_key(dept_dir.name, m.group(2))
+                nk = (period, k[0], seq)
+                if k in physical:
+                    raise ValueError("同一事项存在重复实体，先人工核对，不自动删除：%s / %s" % k)
+                if nk in numbers:
+                    raise ValueError("已有实体档号重复：%s" % (nk,))
+                contents = list(unit.rglob("*"))
+                if any(p.is_symlink() or getattr(p, "is_junction", lambda: False)() for p in contents):
+                    raise ValueError("已有实体含链接，先核对：%s" % unit)
+                if not any(p.is_file() for p in contents):
+                    raise ValueError("已有实体为空：%s" % unit)
+                physical[k] = (period, seq, unit)
+                numbers.add(nk)
+
+    rows = {}
+    paths = []
+    if catalog.is_file():
+        paths.append(catalog)
+    if extra_catalog:
+        extra = Path(extra_catalog).resolve()
+        if not extra.is_file():
+            raise ValueError("指定旧目录不存在：%s" % extra)
+        if extra != catalog.resolve():
+            paths.append(extra)
+    codes = {}
+    for path in paths:
+        seen = set()
+        for r in load_catalog_rows(path):
+            k = matter_key(r["部门"], r["题名"])
+            if k in seen:
+                raise ValueError("已有目录事项重复：%s / %s" % k)
+            seen.add(k)
+            if k in rows:
+                if rows[k]["档号"] != r["档号"]:
+                    raise ValueError("本地目录与指定目录档号冲突：%s / %s" % k)
+                continue  # 本地目录更新，不用旧副本覆盖人工调整
+            if r["档号"] in codes or k not in physical:
+                raise ValueError("已有目录重复或实体缺失：%s / %s" % k)
+            period, seq, path_on_disk = physical[k]
+            if period != r["期限"] or seq != r["序号"] or r["部门"] != path_on_disk.parent.name:
+                raise ValueError("已有目录与实体档号不一致：%s / %s" % k)
+            r["归档路径"] = str(path_on_disk)
+            if period == "永久":
+                r["关联件数"] = sum(p.is_file() for p in path_on_disk.rglob("*"))
+            rows[k] = r
+            codes[r["档号"]] = k
+    if set(physical) != set(rows):
+        k = next(iter(set(physical) - set(rows)))
+        raise ValueError("实体没有目录记录，先核对原成果；未改动：%s / %s" % k)
+    return rows, physical
+
+
+def path_for(root, period, dept, seq, title):
+    if not 1 <= seq <= 9999:
+        raise ValueError("档号超出四位编号：%s" % seq)
+    path = root / period / component(dept) / component("%04d-%s" % (seq, title))
+    if not inside(path, root):
+        raise ValueError("成果路径超出归档根目录")
+    return path
+
+
+def plan_units(args, inbox, root, catalog, pending_csv):
+    previous, physical = existing_records(root, catalog, args.catalog)
+    confirmation = confirm_rows(pending_csv) if pending_csv.is_file() else {}
+    if args.confirm:
+        # 外部确认表覆盖其明确填写项；未填写不抹去已有选择。
+        for k, r in confirm_rows(args.confirm).items():
+            if k not in confirmation or r["确认期限"]:
+                confirmation[k] = r
+    learner = classify.Learner(args.learn) if args.learn else None
+    units, unknown = collect(inbox)
+    if not units:
+        raise ValueError("待归档目录里没有可用文件")
+    keys = set()
+    log = []
+    for u in units:
+        describe(u, learner, args.company)
+        k = matter_key(u.dept, u.title)
+        if k in keys:
+            raise ValueError("本批事项重复或截断后同名：%s / %s" % k)
+        keys.add(k)
+        u.key, u.jobs = k, source_jobs(u, inbox)
+        u.confirmed = confirmation.get(k, {}).get("确认期限", "")
+        u.suggested = u.period
+        if u.confirmed:
+            u.period, u.confidence, u.reason = u.confirmed, "高", "确认表指定"
+        if k in physical:
+            period, seq, old = physical[k]
+            # 对已归档内容只复用原实体，防止同题名异内容被当成同一事项。
+            for src, relative in u.jobs:
+                dst = old / relative
+                if not inside(dst, old) or not dst.is_file() or dst.is_symlink() or sha(dst) != sha(src):
+                    raise ValueError("已归档同名事项与投递内容不一致，请人工核对：%s / %s" % k)
+            if not u.confirmed:
+                u.period = period
+                u.reason = "已有归档期限（需修改请填确认期限）"
+            u.old_path, u.old_period, u.old_seq = old, period, seq
+
+    for k, r in confirmation.items():
+        if k in previous and k not in keys and r["确认期限"] and r["确认期限"] != previous[k]["期限"]:
+            raise ValueError("有需改期限的旧事项不在本次投递目录，请补齐原事项后重跑：%s / %s" % k)
+
+    maxima = {}
+    for (period, seq, disk) in physical.values():
+        key = (period, disk.parent.name)
+        maxima[key] = max(maxima.get(key, 0), seq)
+    rows = dict(previous)
+    operations = []
+    ready = sorted([u for u in units if u.period in PERIODS],
+                   key=lambda u: (PERIODS.index(u.period), u.dept, u.date or "9999-99-99", u.docno, u.title))
+    for u in ready:
+        prior = getattr(u, "old_path", None)
+        if prior and u.old_period == u.period:
+            u.seq, u.dest = u.old_seq, prior
+            log.append("保留已有单元：%s" % prior.relative_to(root))
+            continue
+        nkey = (u.period, u.dept)
+        u.seq = maxima.get(nkey, 0) + 1
+        maxima[nkey] = u.seq
+        u.dest = path_for(root, u.period, u.dept, u.seq, u.key[1])
+        if u.dest.exists():
+            raise ValueError("目标目录已存在：%s" % u.dest)
+        code = classify.doc_code(args.unit_code, args.year, u.period, u.dept, u.seq)
+        if prior:
+            record = dict(previous[u.key])
+            record.update(期限=u.period, 序号=u.seq, 档号=code, 归档路径=str(u.dest))
+            # 转出永久时仅清除路径列的展示；其他编目字段、关联件数保留。
+            log.append("确认改期限：%s → %s（%s → %s）" %
+                       (prior.relative_to(root), u.dest.relative_to(root), previous[u.key]["档号"], code))
+        else:
+            record = dict(期限=u.period, 部门=u.dept, 序号=u.seq, 题名=u.key[1],
+                          收发文=u.io, 文号=u.docno, 责任者=u.owner, 日期=u.date,
+                          关联件数=len(u.files), 档号=code, 归档路径=str(u.dest))
+            log.append("新增归档：%s（%d 个文件）" % (u.dest.relative_to(root), len(u.jobs)))
+        rows[u.key] = record
+        operations.append((u, prior))
+    for u in units:
+        confirmation[u.key] = dict(zip(CONFIRM_FIELDS,
+            [u.dept, u.title, u.suggested or "待定", u.reason, u.confidence, u.confirmed]))
+    log.append("本轮 %d 项；目录累计 %d 项；其中新建 %d 项、改期限 %d 项" %
+               (len(ready), len(rows), sum(old is None for _, old in operations),
+                sum(old is not None for _, old in operations)))
+    return units, unknown, ready, list(rows.values()), confirmation, operations, log
+
+
+def write_confirmation(path, records):
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CONFIRM_FIELDS)
+        writer.writeheader()
+        writer.writerows(records.values())
+
+
+class ArchiveRecoveryRequired(RuntimeError):
+    pass
+
+
+def install_batch(root, stage, operations, rows, output_files):
+    """先暂存新实体与表格，后移动；任何普通异常都回退本批变更。"""
+    moved, replaced = [], []
+    try:
+        for i, (u, old) in enumerate(operations):
+            if old is None:
+                target = stage / "new" / str(i)
+                copy_jobs(u.jobs, target)
+            else:
+                target = old
+            u.staged_source = target
+        for u, _ in operations:
+            if u.dest.exists():
+                raise ValueError("目标在执行期间出现：%s" % u.dest)
+            u.dest.parent.mkdir(parents=True, exist_ok=True)
+            u.staged_source.rename(u.dest)
+            moved.append((u.staged_source, u.dest))
+        issues = self_check(root, rows)
+        if issues:
+            raise ValueError("结果对账失败：\n" + "\n".join(issues))
+        for staged, final in output_files:
+            backup = stage / ("backup-" + final.name)
+            if final.exists():
+                shutil.copy2(final, backup)
+            os.replace(staged, final)
+            replaced.append((final, backup))
+    except BaseException:
+        # 先恢复目录表，再恢复实体；回退失败保留事务目录以供人工恢复。
+        try:
+            for final, backup in reversed(replaced):
+                if backup.exists():
+                    os.replace(backup, final)
+                else:
+                    final.unlink()
+            for old, new in reversed(moved):
+                old.parent.mkdir(parents=True, exist_ok=True)
+                new.rename(old)
+        except BaseException as exc:
+            try:
+                (stage / "需人工恢复.txt").write_text(str(exc), encoding="utf-8")
+            finally:
+                raise ArchiveRecoveryRequired("事务回退未完成，保留暂存目录，禁止继续归档：%s" % stage) from exc
+        raise
 
 
 def write_report(path, year, company, units, skipped_units, log, issues, unknown, dry_run):
@@ -380,105 +641,54 @@ def run(args):
     if inside(out, inbox) or inside(inbox, out):
         raise SystemExit("待归档目录与成果目录不能互相包含")
     year = str(args.year)
+    if not re.fullmatch(r"\d{4}", year):
+        raise SystemExit("归档年度必须是四位数字")
     root = out / ("%s年" % year)
-    learner = classify.Learner(args.learn) if args.learn else None
-    overrides = load_confirm(args.confirm)
-    base_seq = existing_max_seq(args.catalog)
-
-    units, unknown = collect(inbox)
-    if not units:
-        raise SystemExit("待归档目录里没有可用文件")
-    for u in units:
-        describe(u, learner, args.company)
-        if (u.dept, u.title) in overrides:
-            u.period = classify.period_folder(overrides[(u.dept, u.title)])
-            u.confidence, u.reason = "高", "确认表指定"
-
-    ready = [u for u in units if u.period in PERIODS]
-    skipped_units = [u for u in units if u.period not in PERIODS]
-
-    # 编号：按 期限+部门 各自续编，同部门内按日期、文号、题名排序
-    for period in PERIODS:
-        for dept in {u.dept for u in ready if u.period == period}:
-            group = sorted([u for u in ready if u.period == period and u.dept == dept],
-                           key=lambda u: (u.date or "9999-99-99", u.docno, u.title))
-            start = base_seq.get((period, dept), 0)
-            dept_dir = root / period / component(dept)
-            existing = {}
-            if dept_dir.is_dir():
-                for p in dept_dir.iterdir():
-                    if p.is_dir() and "-" in p.name:
-                        existing[p.name.split("-", 1)[1]] = p
-            for i, u in enumerate(group, 1):
-                u.seq = start + i
-                title = classify.safe_title(u.title)
-                if title in existing:  # 重跑同一年：同题名单元已归档，跳过不重复占号
-                    u.duplicate, u.dest = True, existing[title]
-                    continue
-                u.dest = dept_dir / component("%04d-%s" % (u.seq, title))
-
-    log, errors = [], []
-    dup = [u for u in ready if getattr(u, "duplicate", False)]
-    if dup:
-        log.append("同名单元已存在，跳过 %d 个（重跑不会重复归档）" % len(dup))
-    for u in ready:
-        if getattr(u, "duplicate", False):
-            continue
-        try:
-            copy_unit(u, log, args.dry_run)
-        except Exception as exc:  # noqa: BLE001
-            errors.append("%s／%s：%s" % (u.dept, u.title, exc))
-            u.failed = True
-
-    done = [u for u in ready if not getattr(u, "failed", False) and not getattr(u, "duplicate", False)]
-    rows = load_catalog_rows(args.catalog)
-    rows += [dict(期限=u.period, 部门=u.dept, 序号=u.seq, 题名=classify.safe_title(u.title),
-                 收发文=u.io, 文号=u.docno, 责任者=u.owner, 日期=u.date,
-                 关联件数=len(u.files),
-                 档号=classify.doc_code(args.unit_code, year, u.period, u.dept, u.seq),
-                 归档路径=str(u.dest)) for u in done]
-
-    catalog = root / ("%s%s年管理类档案目录.xlsx" % (args.company, year))
+    if not inside(root, out):
+        raise SystemExit("年度成果目录不在指定成果根目录内")
+    catalog = root / component("%s%s年管理类档案目录.xlsx" % (args.company, year))
     pending_csv = root / "待确认清单.csv"
     report = root / "归档报告.md"
+    stage = root / "._archive_transaction"
+    if stage.exists():
+        raise SystemExit("有未结束的归档事务，请先核查并恢复：%s" % stage)
+    recovery_required = False
     if not args.dry_run:
-        build_catalog.build(rows, catalog, year, args.company, args.unit_code)
-        with pending_csv.open("w", encoding="utf-8-sig", newline="") as f:
-            w = csv.writer(f)
-            w.writerow(["部门", "题名", "建议期限", "依据", "置信", "确认期限"])
-            for u in units:
-                w.writerow([u.dept, u.title, u.period or "待定", u.reason, u.confidence, ""])
-        with (root / "复制日志.txt").open("a", encoding="utf-8") as f:
-            f.write("%s\n%s\n" % (datetime.datetime.now(), "\n".join(log[-200:])))
-
-    issues = []
-    if not args.dry_run:
-        try:
-            issues = self_check(root, rows)
-        except Exception as exc:  # noqa: BLE001
-            issues = ["自检未完成：%s" % exc]
-        # 缺日期、内部材料无文号都会触发「必填项缺失」：缺日期已在报告单列，
-        # 无文号的内部材料（2025年目录里也有）属正常，不重复计问题
-        nodate_codes = {r["档号"] for r in rows if not r["日期"]}
-        lenient = {r["档号"] for r in rows if r["日期"] and not r["收发文"]}
-        issues = [i for i in issues
-                  if not any(c and c in i for c in nodate_codes | lenient)]
-    all_issues = issues + errors
-    target = report if not args.dry_run else out / "归档报告（试运行）.md"
-    if args.dry_run:
-        out.mkdir(parents=True, exist_ok=True)
-    write_report(target, year, args.company, done, skipped_units, log, all_issues, unknown, args.dry_run)
-
-    print("归档单元 %d 个（%s），期限未判定 %d 个%s" % (
-        len(done), "、".join("%s%d" % (p, len([u for u in done if u.period == p])) for p in PERIODS),
-        len(skipped_units), "，已存在跳过 %d 个" % len(dup) if dup else ""))
-    if args.dry_run:
-        print("试运行完成，未写入成果文件。报告：%s" % target)
-    else:
-        print("目录：%s\n报告：%s" % (catalog, report))
-    if all_issues:
-        print("需处理 %d 条，见报告" % len(all_issues))
-    return 0
+        root.mkdir(parents=True, exist_ok=True)
+        stage.mkdir()  # 原子创建：阻止同时写入同一年度
+    try:
+        units, unknown, ready, rows, confirmation, operations, log = plan_units(
+            args, inbox, root, catalog, pending_csv)
+        skipped_units = [u for u in units if u.period not in PERIODS]
+        if args.dry_run:
+            out.mkdir(parents=True, exist_ok=True)
+            target = out / "归档报告（试运行）.md"
+            write_report(target, year, args.company, ready, skipped_units, log, [], unknown, True)
+            print("试运行完成，未写入成果文件。报告：%s" % target)
+        else:
+            # 目录与确认记录先生成到隔离暂存；写入失败不触碰现有实体。
+            build_catalog.build(rows, stage / catalog.name, year, args.company, args.unit_code)
+            write_confirmation(stage / pending_csv.name, confirmation)
+            write_report(stage / report.name, year, args.company, ready, skipped_units, log, [], unknown, False)
+            log_path = root / "复制日志.txt"
+            prior_log = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
+            (stage / log_path.name).write_text(prior_log + "%s\n%s\n" %
+                (datetime.datetime.now(), "\n".join(log)), encoding="utf-8")
+            output_files = [(stage / f.name, f) for f in (catalog, pending_csv, report, log_path)]
+            # 记录操作映射；进程异常中断时下次启动会拒绝重跑，便于恢复。
+            (stage / "操作计划.txt").write_text("\n".join(log), encoding="utf-8")
+            install_batch(root, stage, operations, rows, output_files)
+            print("目录：%s\n报告：%s" % (catalog, report))
+        print("本轮归档单元 %d 个，目录累计 %d 个，期限未判定 %d 个" %
+              (len(ready), len(rows), len(skipped_units)))
+        return 0
+    except (ValueError, OSError, RuntimeError) as exc:
+        recovery_required = isinstance(exc, ArchiveRecoveryRequired)
+        print("归档未完成：%s" % exc, file=sys.stderr)
+        return 1
+    finally:
+        if not args.dry_run and not recovery_required and stage.is_dir() and not (stage / "需人工恢复.txt").exists():
+            shutil.rmtree(stage)
 
 
 def init_inbox(inbox: Path):
